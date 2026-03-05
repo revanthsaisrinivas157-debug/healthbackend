@@ -212,11 +212,30 @@ router.post('/create-case', async (req, res) => {
         return res.json({ success: false, message: 'Offline mode', offline: true, data: { _id: 'offline-' + Date.now() } });
     }
     try {
-        const { meshName, anatomicalRegion, painLevel, painType, duration, notes, aiAnalysis, riskLevel, suggestedStream } = req.body;
+        const { meshName, anatomicalRegion, painLevel, painType, duration, notes, aiAnalysis, riskLevel, suggestedStream, patientName, patientAge, patient, language } = req.body;
 
         // Clamp painLevel to 0–10 and map painType to valid enum value
         const safePainLevel = Math.min(10, Math.max(0, Number(painLevel) || 1));
         const safePainType = VALID_PAIN_TYPES.includes(painType) ? painType : 'Other';
+
+        // Extract patient info from multiple possible formats
+        const resolvedPatientName = patientName || patient?.name || 'Anonymous';
+        const resolvedPatientAge = String(patientAge || patient?.age || 'N/A');
+
+        // Server-side stream inference fallback
+        let effectiveStream = suggestedStream || 'General';
+        if (effectiveStream === 'General' || !effectiveStream) {
+            const bp = (meshName || anatomicalRegion || '').toLowerCase();
+            const analysisStr = typeof aiAnalysis === 'string' ? aiAnalysis.toLowerCase() : JSON.stringify(aiAnalysis || {}).toLowerCase();
+
+            const ORTHO_KEYWORDS = ['knee', 'shoulder', 'bone', 'ankle', 'wrist', 'spine', 'elbow', 'hip', 'thigh', 'back', 'joint', 'మోకాలు', 'భుజం', 'ఎముక', 'వెన్నెముక', 'కీలు'];
+            const NEURO_KEYWORDS = ['brain', 'head', 'nerve', 'neurology', 'skull', 'facial', 'మెదడు', 'తల', 'నరం'];
+            const CARDIO_KEYWORDS = ['heart', 'chest', 'cardiology', 'vein', 'artery', 'blood', 'గుండె', 'ఛాతీ'];
+
+            if (ORTHO_KEYWORDS.some(k => bp.includes(k) || analysisStr.includes(k))) effectiveStream = 'Orthopedic';
+            else if (NEURO_KEYWORDS.some(k => bp.includes(k) || analysisStr.includes(k))) effectiveStream = 'Neurology';
+            else if (CARDIO_KEYWORDS.some(k => bp.includes(k) || analysisStr.includes(k))) effectiveStream = 'Cardiology';
+        }
 
         const record = new PainRecord({
             meshName: meshName || 'Unknown',
@@ -227,7 +246,10 @@ router.post('/create-case', async (req, res) => {
             notes: notes || '',
             aiAnalysis: aiAnalysis || {},
             riskLevel: riskLevel || 'Low',
-            suggestedStream: suggestedStream || 'General',
+            suggestedStream: effectiveStream,
+            patientName: resolvedPatientName,
+            patientAge: resolvedPatientAge,
+            language: language || 'en',
             status: 'PENDING',
             timestamp: Date.now()
         });
@@ -280,6 +302,9 @@ router.post('/send-to-doctor', async (req, res) => {
             aiAnalysis: analysisRaw,
             riskLevel: riskLevel,
             suggestedStream: suggestedStream,
+            patientName: patient?.name || 'Anonymous',
+            patientAge: String(patient?.age || 'N/A'),
+            language: req.body.language || 'en',
             status: 'PENDING',
             timestamp: Date.now()
         });
@@ -336,16 +361,49 @@ router.post('/doctor-approve', async (req, res) => {
         if (status === 'modified') targetStatus = 'MODIFIED_VERIFIED';
         else if (status === 'rejected') targetStatus = 'REJECTED';
 
-        let updateData = { status: targetStatus, verifiedAt: new Date() };
+        // First, fetch the original record to know the patient's language preference
+        const originalRecord = await PainRecord.findById(id);
+        if (!originalRecord) {
+            console.error(`[DEBUG] Record not found for ID: ${id}`);
+            return res.status(404).json({ success: false, message: 'Record not found' });
+        }
+
+        let updateData = { status: targetStatus, verifiedAt: new Date(), verifiedByDoctor: true };
 
         if (modifiedAnalysis) {
             console.log(`[DEBUG] Modified Analysis provided: ${typeof modifiedAnalysis === 'string' ? modifiedAnalysis.substring(0, 50) + '...' : 'object'}`);
+            let englishAnalysis;
             try {
                 // If it's a string, try to parse it (app.js sends string from textarea)
-                updateData.aiAnalysis = typeof modifiedAnalysis === 'string' ? JSON.parse(modifiedAnalysis) : modifiedAnalysis;
+                englishAnalysis = typeof modifiedAnalysis === 'string' ? JSON.parse(modifiedAnalysis) : modifiedAnalysis;
             } catch (e) {
                 console.error(`[DEBUG] JSON Parse failed for modifiedAnalysis:`, e.message);
-                updateData.aiAnalysis = modifiedAnalysis;
+                englishAnalysis = modifiedAnalysis;
+            }
+
+            // Always treat the doctor's edits as the master English version
+            updateData.analysis_en = englishAnalysis;
+
+            // Re-translate to Telugu if that's the patient's preference
+            const patientLang = originalRecord.language || 'en';
+            if (patientLang === 'te') {
+                console.log(`[DEBUG] Patient language is Telugu. Re-translating doctor's English edits...`);
+                try {
+                    const teluguAnalysis = await translateObject(englishAnalysis, 'te');
+                    updateData.analysis_te = teluguAnalysis;
+                    // Keep compatibility with existing aiAnalysis field
+                    updateData.aiAnalysis = {
+                        english: englishAnalysis,
+                        localized: teluguAnalysis
+                    };
+                    console.log(`[DEBUG] Re-translation to Telugu successful.`);
+                } catch (translateErr) {
+                    console.error(`[DEBUG] Translation failed:`, translateErr.message);
+                    updateData.analysis_te = englishAnalysis; // Fallback
+                    updateData.aiAnalysis = englishAnalysis;
+                }
+            } else {
+                updateData.aiAnalysis = englishAnalysis;
             }
         }
 
@@ -371,10 +429,22 @@ router.get('/patient-status/:caseId', async (req, res) => {
         if (!record) return res.status(404).json({ error: 'Case not found' });
 
         if (record.status === 'VERIFIED' || record.status === 'MODIFIED_VERIFIED') {
+            // Return the localized (patient's language) version when it exists.
+            let analysisForPatient;
+
+            if (record.language === 'te' && record.analysis_te) {
+                analysisForPatient = record.analysis_te;
+            } else if (record.aiAnalysis && record.aiAnalysis.localized) {
+                analysisForPatient = record.aiAnalysis.localized;
+            } else {
+                analysisForPatient = record.aiAnalysis.english || record.aiAnalysis;
+            }
+
             res.json({
                 status: record.status === 'VERIFIED' ? 'agreed' : 'modified',
-                modifiedAnalysis: record.aiAnalysis,
-                doctorNotes: record.doctorNotes
+                modifiedAnalysis: analysisForPatient,
+                doctorNotes: record.doctorNotes,
+                patientLanguage: record.language || 'en'
             });
         } else if (record.status === 'REJECTED') {
             res.json({ status: 'rejected' });
@@ -390,7 +460,34 @@ router.get('/patient-status/:caseId', async (req, res) => {
 router.post('/doctor-login', async (req, res) => {
     try {
         const { doctorId, password } = req.body;
-        const doctor = await Doctor.findOne({ doctorId });
+
+        // Offline fallback for authentication since create-case also uses offline mode
+        if (!isDbConnected()) {
+            console.log('⚠️  Offline mode: Authenticating against default doctors list.');
+            const defaultDoctors = [
+                { doctorId: "ORTHO01", password: "Ortho@123", stream: "Orthopedic", active: true },
+                { doctorId: "NEURO01", password: "Neuro@123", stream: "Neurology", active: true },
+                { doctorId: "CARDIO01", password: "Cardio@123", stream: "Cardiology", active: true },
+                { doctorId: "GEN01", password: "General@123", stream: "General", active: true }
+            ];
+            const doctor = defaultDoctors.find(d => d.doctorId === doctorId);
+            if (!doctor) return res.status(401).json({ message: 'Invalid credentials' });
+            if (doctor.password !== password) return res.status(401).json({ message: 'Invalid credentials' });
+
+            const token = jwt.sign(
+                { doctorId: doctor.doctorId, stream: doctor.stream },
+                process.env.JWT_SECRET || 'super-secret-doctor-key-12345',
+                { expiresIn: '8h' }
+            );
+
+            return res.json({
+                doctorId: doctor.doctorId,
+                stream: doctor.stream,
+                token
+            });
+        }
+
+        const doctor = await Doctor.findOne({ doctorId }).maxTimeMS(5000); // 5s timeout instead of hanging
         if (!doctor) return res.status(401).json({ message: 'Invalid credentials' });
         if (doctor.password !== password) return res.status(401).json({ message: 'Invalid credentials' });
         if (!doctor.active) return res.status(403).json({ message: 'Account is inactive' });
@@ -407,6 +504,7 @@ router.post('/doctor-login', async (req, res) => {
             token
         });
     } catch (err) {
+        console.error('Doctor login error:', err.message);
         res.status(500).json({ message: err.message });
     }
 });
@@ -415,18 +513,42 @@ router.post('/doctor-login', async (req, res) => {
 router.get('/dashboard-stats', protectDoctorRoute, async (req, res) => {
     try {
         const stream = req.doctor.stream;
-        const totalPending = await PainRecord.countDocuments({ status: 'PENDING', suggestedStream: stream });
+        const streamRegex = new RegExp(`^${stream}$`, 'i');
+        const totalPending = await PainRecord.countDocuments({ status: 'PENDING', suggestedStream: streamRegex });
 
         const today = new Date();
         today.setHours(0, 0, 0, 0);
         const verifiedToday = await PainRecord.countDocuments({
             status: { $in: ['VERIFIED', 'MODIFIED_VERIFIED'] },
-            suggestedStream: stream,
+            suggestedStream: streamRegex,
             verifiedAt: { $gte: today }
         });
 
-        const modifiedCases = await PainRecord.countDocuments({ status: 'MODIFIED_VERIFIED', suggestedStream: stream });
-        const recentActivity = await PainRecord.find({ suggestedStream: stream }).sort({ timestamp: -1 }).limit(10);
+        const modifiedCases = await PainRecord.countDocuments({ status: 'MODIFIED_VERIFIED', suggestedStream: streamRegex });
+        const records = await PainRecord.find({ suggestedStream: streamRegex }).sort({ timestamp: -1 }).limit(10);
+
+        // Map records to include parsed patient data
+        const recentActivity = records.map(r => {
+            let patientName = r.patientName;
+            let patientAge = r.patientAge;
+
+            // If fields are missing or placeholders, try parsing from notes as fallback
+            if (r.notes && (!patientName || patientName === 'Anonymous' || !patientAge || patientAge === 'N/A' || patientAge === 'Unknown')) {
+                const nameMatch = r.notes.match(/Patient:\s*([^,]+)/);
+                const ageMatch = r.notes.match(/Age:\s*([^,]+)/);
+                if (nameMatch && (!patientName || patientName === 'Anonymous')) patientName = nameMatch[1].trim();
+                if (ageMatch && (!patientAge || patientAge === 'N/A' || patientAge === 'Unknown')) patientAge = ageMatch[1].trim();
+            }
+
+            patientName = patientName || 'Anonymous';
+            patientAge = patientAge || 'N/A';
+            return {
+                ...r.toObject(),
+                id: r._id,
+                patientName,
+                patientAge
+            };
+        });
 
         res.json({ totalPending, verifiedToday, modifiedCases, recentActivity });
     } catch (err) {
@@ -436,8 +558,38 @@ router.get('/dashboard-stats', protectDoctorRoute, async (req, res) => {
 
 router.get('/cases', protectDoctorRoute, async (req, res) => {
     try {
-        const stream = req.doctor.stream;
-        const cases = await PainRecord.find({ status: 'PENDING', suggestedStream: stream }).sort({ timestamp: -1 });
+        const stream = req.doctor.stream; // e.g. "Orthopedic"
+
+        // Use a case-insensitive regex for the stream matching
+        const streamRegex = new RegExp(`^${stream}$`, 'i');
+        const records = await PainRecord.find({
+            status: 'PENDING',
+            suggestedStream: streamRegex
+        }).sort({ timestamp: -1 });
+
+        // Map records to include parsed patient data
+        const cases = records.map(r => {
+            let patientName = r.patientName;
+            let patientAge = r.patientAge;
+
+            // If fields are missing or placeholders, try parsing from notes as fallback
+            if (r.notes && (!patientName || patientName === 'Anonymous' || !patientAge || patientAge === 'N/A' || patientAge === 'Unknown')) {
+                const nameMatch = r.notes.match(/Patient:\s*([^,]+)/);
+                const ageMatch = r.notes.match(/Age:\s*([^,]+)/);
+                if (nameMatch && (!patientName || patientName === 'Anonymous')) patientName = nameMatch[1].trim();
+                if (ageMatch && (!patientAge || patientAge === 'N/A' || patientAge === 'Unknown')) patientAge = ageMatch[1].trim();
+            }
+
+            patientName = patientName || 'Anonymous';
+            patientAge = patientAge || 'N/A';
+            return {
+                ...r.toObject(),
+                id: r._id,
+                patientName,
+                patientAge
+            };
+        });
+
         res.json(cases);
     } catch (err) {
         res.status(500).json({ message: err.message });
@@ -446,9 +598,27 @@ router.get('/cases', protectDoctorRoute, async (req, res) => {
 
 router.get('/case/:caseId', protectDoctorRoute, async (req, res) => {
     try {
-        const record = await PainRecord.findById(req.params.caseId);
-        if (!record) return res.status(404).json({ message: 'Case not found' });
-        res.json(record);
+        const r = await PainRecord.findById(req.params.caseId);
+        if (!r) return res.status(404).json({ message: 'Case not found' });
+
+        // Parse patient data
+        let patientName = r.patientName || 'Unknown';
+        let patientAge = r.patientAge || 'N/A';
+        if (r.notes && (!r.patientName || !r.patientAge)) {
+            const nameMatch = r.notes.match(/Patient:\s*([^,]+)/);
+            const ageMatch = r.notes.match(/Age:\s*([^,]+)/);
+            if (nameMatch) patientName = nameMatch[1].trim();
+            if (ageMatch) patientAge = ageMatch[1].trim();
+        }
+
+        const mappedCase = {
+            ...r.toObject(),
+            id: r._id,
+            patientName,
+            patientAge
+        };
+
+        res.json(mappedCase);
     } catch (err) {
         res.status(500).json({ message: err.message });
     }
@@ -461,15 +631,38 @@ router.post('/verify-case', protectDoctorRoute, async (req, res) => {
         // Map Doctor Portal statuses (APPROVE, MODIFIED_VERIFIED, REJECTED)
         let targetStatus = status;
         if (status === 'APPROVE') targetStatus = 'VERIFIED';
-        // Draft isn't strictly verified, but maybe we just leave it PENDING and update notes.
         if (status === 'DRAFT') targetStatus = 'PENDING';
+
+        const originalRecord = await PainRecord.findById(caseId);
+        if (!originalRecord) return res.status(404).json({ message: 'Case not found' });
+
+        let finalAnalysis = updatedAnalysis;
+
+        // If the patient requested a localized language, ensure the doctor's edits (English) are translated back.
+        if (originalRecord.language && originalRecord.language !== 'en') {
+            const targetLang = originalRecord.language;
+
+            // If updatedAnalysis is nested (contains 'english'), use that. Otherwise use the whole thing as English base.
+            const englishBase = updatedAnalysis.english || updatedAnalysis;
+
+            console.log(`[Verify-Case] Translating doctor edits into: ${targetLang}`);
+            const localizedTranslated = await translateObject(englishBase, targetLang);
+
+            finalAnalysis = {
+                english: englishBase,
+                localized: localizedTranslated
+            };
+        }
 
         const updated = await PainRecord.findByIdAndUpdate(caseId, {
             status: targetStatus,
-            aiAnalysis: updatedAnalysis,
+            aiAnalysis: finalAnalysis,
+            analysis_en: finalAnalysis.english || finalAnalysis,
+            analysis_te: finalAnalysis.localized || (originalRecord.language === 'te' ? finalAnalysis.localized : null),
             suggestedStream: updatedStream,
             riskLevel: updatedRiskLevel,
             doctorNotes,
+            verifiedByDoctor: true,
             verifiedBy: req.doctor.doctorId,
             verifiedAt: new Date()
         }, { new: true });
@@ -489,7 +682,11 @@ const suggestionsCache = new Map();
 const patientAnalysisCache = new Map();
 
 async function callGeminiWithRetry(prompt, systemInstruction, responseMimeType = "application/json", retries = 3, delay = 3000) {
+    // Corrected model name to gemini-2.5-flash
     const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${process.env.GEMINI_API_KEY}`;
+
+    // Merge system instruction into the prompt for better compatibility
+    const fullPrompt = `${systemInstruction}\n\nSTRICT INSTRUCTION: Your response must be a valid JSON object only. Do not include markdown code blocks (like \`\`\`json) or any other text.\n\nPROMPT: ${prompt}`;
 
     for (let i = 0; i < retries; i++) {
         try {
@@ -497,9 +694,7 @@ async function callGeminiWithRetry(prompt, systemInstruction, responseMimeType =
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    systemInstruction: { parts: [{ text: systemInstruction }] },
-                    contents: [{ parts: [{ text: prompt }] }],
-                    generationConfig: { responseMimeType }
+                    contents: [{ parts: [{ text: fullPrompt }] }]
                 })
             });
 
@@ -525,6 +720,33 @@ async function callGeminiWithRetry(prompt, systemInstruction, responseMimeType =
         }
     }
     throw new Error('Gemini API Error: Retry loop exhausted without completion.');
+}
+
+async function translateObject(obj, targetLanguage) {
+    if (!obj || targetLanguage === 'en') return obj;
+
+    const prompt = `Translate the following medical analysis JSON object into ${targetLanguage}. 
+Maintain the exact same JSON structure. Translation must be accurate and medical.
+Keep the keys in English as they are.
+Object: ${JSON.stringify(obj)}
+
+STRICT INSTRUCTION: Return ONLY the translated JSON object. No markdown, no extra text.`;
+
+    try {
+        const data = await callGeminiWithRetry(prompt, `You are a professional medical translator into ${targetLanguage}.`);
+        const resultText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+
+        // Strip markdown fences
+        let cleanStr = resultText.replace(/```json/gi, '').replace(/```/gi, '').trim();
+        const jsonMatch = cleanStr.match(/\{[\s\S]*\}/);
+        if (jsonMatch) {
+            return JSON.parse(jsonMatch[0]);
+        }
+        return obj; // Fallback to original
+    } catch (e) {
+        console.error("Translation failed:", e);
+        return obj;
+    }
 }
 
 router.post('/analyze-patient', async (req, res) => {
@@ -553,29 +775,66 @@ Pain Details:
 - Swelling: ${swelling}
 - Other Symptoms: ${symptoms || 'None'}
 - Previous Injury: ${injury}
+- Requested Language: ${req.body.language || 'English'}
 
-Please provide a structured response, preferably as valid JSON with the following exactly named keys:
+IMPORTANT: If the requested language is NOT English, you MUST return a JSON object with TWO top-level keys: "english" and "localized".
+Both keys must contain identical structured medical reports, one in English and one in the requested language.
+If the requested language IS English, just return the report object directly.
+
+Each report object MUST use these exact keys:
 {
   "typesOfPain": ["type 1", "type 2"],
   "possibleDiseases": ["disease 1", "disease 2"],
-  "causesOfProblem": ["cause 1", "cause 2"],
-  "riskLevel": "Low / Moderate / High",
+  "causes": ["cause 1", "cause 2"],
+  "riskLevel": "Low/Medium/High/Critical",
   "homeRemedies": ["remedy 1", "remedy 2"],
-  "foodDeficiencyGuidance": ["guidance 1", "guidance 2"],
-  "medicinesGuidance": ["medicine 1", "medicine 2"],
-  "doctorConsultation": "explanation about when to consult",
+  "foodGuidance": ["tip 1", "tip 2"],
+  "medicineGuidance": ["guideline 1", "guideline 2"],
+  "doctorConsultation": ["rule 1", "rule 2"],
   "preventionTips": ["tip 1", "tip 2"],
   "emergencyWarningSigns": ["sign 1", "sign 2"]
-}`;
+}
+`;
 
-        const data = await callGeminiWithRetry(prompt, 'You are an advanced AI medical assistant providing localized pain assessment.');
-        const resultText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+        try {
+            const data = await callGeminiWithRetry(prompt, 'You are an advanced AI medical assistant providing localized pain assessment.');
+            const resultText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
 
-        // Save to cache
-        if (data) patientAnalysisCache.set(cacheKey, resultText);
-        if (patientAnalysisCache.size > 50) patientAnalysisCache.delete(patientAnalysisCache.keys().next().value);
+            let finalResult = resultText;
+            try {
+                // Strip markdown code blocks if present
+                let cleanStr = resultText.replace(/```json/gi, '').replace(/```/gi, '').trim();
+                const jsonMatch = cleanStr.match(/\{[\s\S]*\}/);
+                if (jsonMatch) {
+                    finalResult = JSON.parse(jsonMatch[0]);
+                } else {
+                    finalResult = { raw: resultText };
+                }
+            } catch (e) {
+                console.error("JSON parse error in analyze-patient:", e);
+                finalResult = { raw: resultText };
+            }
 
-        res.json({ result: resultText });
+            res.json({ result: finalResult });
+        } catch (geminiError) {
+            console.error('Gemini API exhausted or failed. Using medical fallback for patient analysis.', geminiError.message);
+
+            // Comprehensive medical fallback for localized pain
+            const fallback = {
+                typesOfPain: ["Somatic localized pain", "Musculoskeletal tension"],
+                possibleDiseases: ["Muscle strain", "Minor inflammation", "Local tissue fatigue"],
+                causes: ["Overuse or repetitive motion", "Postural stress", "Minor physical impact"],
+                riskLevel: intensity === 'High' ? "Moderate" : "Low",
+                homeRemedies: ["Rest the affected area", "Apply ice pack for 15 mins", "Gentle range-of-motion stretching"],
+                foodGuidance: ["Stay hydrated (8+ glasses of water)", "Increase magnesium-rich foods (spinach, nuts)", "Vitamin C for tissue repair"],
+                medicineGuidance: ["Consider OTC Ibuprofen or Paracetamol for pain", "Topical pain relief creams", "Consult pharmacist for dosage"],
+                doctorConsultation: ["If pain persists for more than 72 hours", "If you develop fever or redness", "If mobility is severely restricted"],
+                preventionTips: ["Regular stretching before activity", "Improve ergonomic setup", "Avoid lifting heavy objects temporarily"],
+                emergencyWarningSigns: ["Sudden numbness or tingling", "Loss of bladder/bowel control", "Severe, worsening localized swelling"]
+            };
+
+            res.json({ result: fallback });
+        }
     } catch (error) {
         console.error('Error in analyze-patient:', error);
         res.status(500).json({ error: 'Failed to analyze patient data.' });
@@ -601,9 +860,22 @@ Please provide a structured response, preferably as valid JSON with the followin
   "diagnosticMethods": ["method 1", "method 2"]
 }`;
         const data = await callGeminiWithRetry(prompt, 'You are an advanced AI medical assistant providing anatomical analysis to doctors.');
-        console.log('Gemini Analysis Doctor Data:', JSON.stringify(data, null, 2));
         const resultText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
-        res.json({ result: resultText });
+
+        let finalResult = resultText;
+        try {
+            const jsonMatch = resultText.match(/\{[\s\S]*\}/);
+            if (jsonMatch) {
+                finalResult = JSON.parse(jsonMatch[0]);
+            } else {
+                finalResult = { raw: resultText };
+            }
+        } catch (e) {
+            console.error("JSON parse error in analyze-doctor:", e);
+            finalResult = { raw: resultText };
+        }
+
+        res.json({ result: finalResult });
     } catch (error) {
         console.error('Error in analyze-doctor endpoint:', error);
         res.status(500).json({ error: 'Failed to analyze doctor data.', details: error.message });
@@ -631,19 +903,130 @@ Provide the output strictly as a valid JSON array of exactly 5 strings:
             return res.json({ result: suggestionsCache.get(cacheKey) });
         }
 
-        const data = await callGeminiWithRetry(prompt, 'You are a concise, helpful virtual health assistant.');
-        const resultText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
+        try {
+            const data = await callGeminiWithRetry(prompt, 'You are a concise, helpful virtual health assistant.');
+            const resultText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '[]';
 
-        // Save to cache
-        if (data) suggestionsCache.set(cacheKey, resultText);
-        // Optional: Implement simple cache cleanup if it grows too large
-        if (suggestionsCache.size > 100) suggestionsCache.delete(suggestionsCache.keys().next().value);
+            let finalResult = resultText;
+            try {
+                let cleanStr = resultText.replace(/```json/gi, '').replace(/```/gi, '').trim();
+                const jsonMatch = cleanStr.match(/\[[\s\S]*\]/);
+                if (jsonMatch) {
+                    finalResult = JSON.parse(jsonMatch[0]);
+                } else {
+                    finalResult = resultText;
+                }
+            } catch (e) {
+                console.error("JSON parse error in health-suggestions:", e);
+                finalResult = resultText;
+            }
 
-        res.json({ result: resultText });
+            res.json({ result: finalResult });
+        } catch (geminiError) {
+            console.error('Gemini API exhausted or failed. Using fallback health suggestions.', geminiError.message);
+
+            // Hardcoded medical fallbacks based on vitals range
+            let fallback = [
+                "Monitor your vitals daily and keep a detailed log for your physician.",
+                "Ensure balanced hydration (approx. 2-3 liters of water per day).",
+                "Maintain a consistent sleep schedule to support hormonal balance.",
+                "Incorporate 30 minutes of light physical activity like walking.",
+                "Limit sodium intake and processed foods to support heart health."
+            ];
+
+            // Specific vitals-based adjustments
+            if (bp && (parseInt(bp.split('/')[0]) > 140)) {
+                fallback[0] = "Prioritize stress management and low-sodium diet due to elevated BP.";
+            }
+            if (sugar && parseInt(sugar) > 140) {
+                fallback[1] = "Reduce refined sugar and simple carbohydrate intake.";
+            }
+            if (hr && parseInt(hr) > 100) {
+                fallback[3] = "Practice deep breathing exercises to help regulate heart rate.";
+            }
+
+            res.json({ result: fallback });
+        }
     } catch (error) {
         console.error('Error in health-suggestions:', error);
         res.status(500).json({ error: 'Failed to fetch suggestions.', details: error.message });
     }
 });
 
+// POST /api/analyze-doctor-pain
+// Used by the Doctor login section's "Pain Analysis" modal (submitDoctorPainAnalysis in app.js)
+router.post('/analyze-doctor-pain', async (req, res) => {
+    try {
+        const { meshName, anatomicalRegion, painLevel, painType, duration, notes, severity, additionalSymptoms } = req.body;
+
+        const intensity = severity || painLevel || 'Normal';
+
+        const prompt = `Medical assessment for localized pain (Doctor simulation mode).
+Pain Details:
+- Body Part / Mesh: ${meshName || anatomicalRegion || 'Unknown'}
+- Anatomical Region: ${anatomicalRegion || meshName || 'Unknown'}
+- Pain Intensity: ${intensity}
+- Pain Type: ${painType || 'Somatic'}
+- Duration: ${duration || 'Not specified'}
+- Notes: ${notes || 'None'}
+- Additional Symptoms: ${additionalSymptoms || 'None'}
+
+STRICT INSTRUCTION: Return ONLY a valid JSON object with these exact keys (no markdown, no extra text):
+{
+  "typesOfPain": ["type 1", "type 2"],
+  "possibleDiseases": ["disease 1", "disease 2"],
+  "causes": ["cause 1", "cause 2"],
+  "riskLevel": "Low/Medium/High/Critical",
+  "homeRemedies": ["remedy 1", "remedy 2"],
+  "foodGuidance": ["tip 1", "tip 2"],
+  "medicineGuidance": ["guideline 1", "guideline 2"],
+  "doctorConsultation": ["rule 1", "rule 2"],
+  "preventionTips": ["tip 1", "tip 2"],
+  "emergencyWarningSigns": ["sign 1", "sign 2"]
+}`;
+
+        try {
+            const data = await callGeminiWithRetry(prompt, 'You are an advanced AI medical assistant providing pain assessment for doctor simulation purposes.');
+            const resultText = data?.candidates?.[0]?.content?.parts?.[0]?.text || '{}';
+
+            let finalResult = resultText;
+            try {
+                let cleanStr = resultText.replace(/```json/gi, '').replace(/```/gi, '').trim();
+                const jsonMatch = cleanStr.match(/\{[\s\S]*\}/);
+                if (jsonMatch) {
+                    finalResult = JSON.parse(jsonMatch[0]);
+                } else {
+                    finalResult = { raw: resultText };
+                }
+            } catch (e) {
+                console.error("JSON parse error in analyze-doctor-pain:", e);
+                finalResult = { raw: resultText };
+            }
+
+            res.json({ result: finalResult });
+        } catch (geminiError) {
+            console.error('Gemini API exhausted or failed in analyze-doctor-pain. Using fallback.', geminiError.message);
+
+            const fallback = {
+                typesOfPain: ["Somatic localized pain", "Musculoskeletal tension"],
+                possibleDiseases: ["Muscle strain", "Minor inflammation", "Local tissue fatigue"],
+                causes: ["Overuse or repetitive motion", "Postural stress", "Minor physical impact"],
+                riskLevel: intensity === 'High' ? "Moderate" : "Low",
+                homeRemedies: ["Rest the affected area", "Apply ice pack for 15 mins", "Gentle range-of-motion stretching"],
+                foodGuidance: ["Stay hydrated (8+ glasses of water)", "Increase magnesium-rich foods (spinach, nuts)", "Vitamin C for tissue repair"],
+                medicineGuidance: ["Consider OTC Ibuprofen or Paracetamol for pain", "Topical pain relief creams", "Consult pharmacist for dosage"],
+                doctorConsultation: ["If pain persists for more than 72 hours", "If you develop fever or redness", "If mobility is severely restricted"],
+                preventionTips: ["Regular stretching before activity", "Improve ergonomic setup", "Avoid lifting heavy objects temporarily"],
+                emergencyWarningSigns: ["Sudden numbness or tingling", "Loss of bladder/bowel control", "Severe, worsening localized swelling"]
+            };
+
+            res.json({ result: fallback });
+        }
+    } catch (error) {
+        console.error('Error in analyze-doctor-pain:', error);
+        res.status(500).json({ error: 'Failed to analyze doctor pain data.', details: error.message });
+    }
+});
+
 module.exports = router;
+

@@ -6,6 +6,11 @@ const cors = require('cors');
 const apiRoutes = require('./routes');
 
 const app = express();
+// Silence common internal Chrome DevTools requests
+app.get('/.well-known/appspecific/com.chrome.devtools.json', (req, res) => {
+    res.status(404).json({ error: 'Not supported' });
+});
+
 const PORT = process.env.PORT || 3000;
 const MONGO_URI = process.env.MONGO_URI || 'mongodb://localhost:27017/anatomy_db';
 
@@ -23,7 +28,7 @@ app.use((req, res, next) => {
 });
 
 // Serve static frontend files from the hackathon project explicitly
-const hackathonPublicPath = path.join(__dirname, '../../hackathon/public');
+const hackathonPublicPath = 'C:\\Users\\revanth\\OneDrive\\Desktop\\hackathon\\public';
 app.use(express.static(hackathonPublicPath));
 
 // Also support specific static folders as redundancy
@@ -33,7 +38,17 @@ app.use('/css', express.static(path.join(hackathonPublicPath, 'css')));
 // Serve 3D models from the specific Windows path requested by the hackathon frontend
 const modelsPath = 'C:\\Users\\LENOVO\\OneDrive\\Desktop\\systems';
 app.use('/models', express.static(modelsPath));
-app.use('/assets', express.static(path.join(hackathonPublicPath, 'assets')));
+// Use the assets folder from the doctor portal as it contains the bundled SPA files
+app.use('/assets', express.static(path.join(__dirname, '../../doctor verification/dist/assets')));
+
+// Serve Doctor Verification Portal
+const doctorPortalPath = path.join(__dirname, '../../doctor verification/dist');
+app.use('/doctor', express.static(doctorPortalPath));
+
+// Fallback for Doctor Portal SPA (if accessed via /doctor/...)
+app.get('/doctor/*', (req, res) => {
+    res.sendFile(path.join(doctorPortalPath, 'index.html'));
+});
 
 // API routes
 app.use('/api', apiRoutes);
@@ -107,5 +122,11 @@ mongoose.connect(MONGO_URI)
             }
         });
     });
+
+// 404 Handler with logging (Fall-through)
+app.use((req, res, next) => {
+    console.warn(`[404] Not Found: ${req.method} ${req.url} (Original: ${req.originalUrl})`);
+    res.status(404).send('Resource Not Found');
+});
 
 module.exports = app;

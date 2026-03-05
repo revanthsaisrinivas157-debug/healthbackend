@@ -34,19 +34,55 @@ const painRecordSchema = new mongoose.Schema({
     type: Date,
     default: Date.now
   },
+  patientName: {
+    type: String,
+    trim: true
+  },
+  patientAge: {
+    type: String,
+    trim: true
+  },
+  painLocation: {
+    type: String,
+    trim: true
+  },
+  severity: {
+    type: String,
+    trim: true
+  },
+  additionalSymptoms: {
+    type: String,
+    trim: true
+  },
   aiAnalysis: {
+    type: Object
+  },
+  analysis_en: {
+    type: Object
+  },
+  analysis_te: {
     type: Object
   },
   riskLevel: {
     type: String
   },
   suggestedStream: {
-    type: String
+    type: String,
+    trim: true,
+    default: 'General'
+  },
+  language: {
+    type: String,
+    default: 'en'
   },
   status: {
     type: String,
     enum: ['PENDING', 'VERIFIED', 'MODIFIED_VERIFIED', 'REJECTED'],
     default: 'PENDING'
+  },
+  verifiedByDoctor: {
+    type: Boolean,
+    default: false
   },
   doctorNotes: {
     type: String
